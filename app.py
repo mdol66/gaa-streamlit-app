@@ -112,6 +112,70 @@ td, th {
 </style>
 """, unsafe_allow_html=True)
 
+
+TEAM_A = "Team A"
+TEAM_B = "Team B"
+TEAM_ROLE = "__team_role__"
+MATCH_KEY = "__fixture_key__"
+LEGACY_TEAM_A = {"ballintubber", "bt"}
+EXPLICIT_TEAM_A = {"team a", "team_a", "team-a", "teama"}
+EXPLICIT_TEAM_B = {"team b", "team_b", "team-b", "teamb", "opposition", "opp"}
+NON_TEAM_VALUES = {"", "nan", "none", "<na>", "1st half", "2nd half"}
+
+
+def team_key(value) -> str:
+    """Normalise identity for matching, without editing the CSV team name."""
+    key = "" if pd.isna(value) else " ".join(str(value).split()).casefold()
+    return "ballintubber" if key in LEGACY_TEAM_A else key
+
+
+def fixture_teams(df, team_col):
+    fixtures = {}
+    for match, events in df.groupby(MATCH_KEY, sort=False):
+        names = {}
+        for value in events[team_col]:
+            key = team_key(value)
+            if key not in NON_TEAM_VALUES:
+                names.setdefault(key, str(value).strip())
+        fixtures[match] = names
+    return fixtures
+
+
+def default_team_roles(names):
+    """Use known role labels first, otherwise use the fixture's event order."""
+    keys = list(names)
+    a = next((k for k in keys if k in EXPLICIT_TEAM_A), None)
+    if a is None:
+        a = next((k for k in keys if k in LEGACY_TEAM_A), None)
+    b = next((k for k in keys if k in EXPLICIT_TEAM_B), None)
+    if len(keys) <= 2:
+        if a is None:
+            a = next((k for k in keys if k != b), None)
+        if b is None:
+            b = next((k for k in keys if k != a), None)
+    return a, b
+
+
+def assign_team_roles(df, team_col, assignments):
+    normalised_teams = df[team_col].map(team_key)
+    return pd.Series([
+        TEAM_A if a is not None and team == a
+        else TEAM_B if b is not None and team == b
+        else ""
+        for match, team in zip(df[MATCH_KEY], normalised_teams)
+        for a, b in [assignments[match]]
+    ], index=df.index, dtype="object")
+
+
+def ordered_matches(matches):
+    return sorted(matches, key=lambda x: (0, int(x)) if x.isdigit() else (1, x.casefold()))
+
+
+def sort_match_rows(frame):
+    ranks = {key: i for i, key in enumerate(ordered_matches(frame[MATCH_KEY].unique()))}
+    return frame.sort_values(MATCH_KEY, key=lambda values: values.map(ranks), kind="stable")
+
+
 def safe_col_lookup(df: pd.DataFrame, candidates: list[str]) -> Optional[str]:
     lower_map = {c.lower(): c for c in df.columns}
     for candidate in candidates:
@@ -239,7 +303,7 @@ def add_pitch_labels(fig: go.Figure) -> None:
     fig.add_annotation(
         x=50,
         y=0,
-        text="Opposition GOAL",
+        text=f"{TEAM_B} GOAL",
         showarrow=False,
         font=dict(
             size=18,
@@ -250,7 +314,7 @@ def add_pitch_labels(fig: go.Figure) -> None:
     fig.add_annotation(
         x=50,
         y=100,
-        text="Ballintubber GOAL",
+        text=f"{TEAM_A} GOAL",
         showarrow=False,
         font=dict(
             size=18,
@@ -515,7 +579,7 @@ def build_player_scoring_table(
 
     player_scoring_df = plot_df.copy()
     player_scoring_df = player_scoring_df[
-        player_scoring_df[cols["team"]].astype(str).str.lower() == "ballintubber"
+        player_scoring_df[TEAM_ROLE].eq(TEAM_A)
     ].copy()
 
     if player_scoring_df.empty:
@@ -617,7 +681,7 @@ def classify_score_source(
 ):
     score_row = match_df.loc[score_idx]
 
-    score_team = str(score_row[cols["team"]]).strip().lower()
+    score_team = team_key(score_row[cols["team"]])
     score_half = str(score_row[cols["half"]]).strip().lower()
     score_event = str(score_row[cols["stat1"]]).strip().lower()
     score_time = str(
@@ -641,7 +705,13 @@ def classify_score_source(
     if (
         score_half == "1st half"
         and str(score_row[cols["time"]]).strip() == "00:53"
-        and score_team != "ballintubber"
+        and score_row[TEAM_ROLE] == TEAM_B
+        and (
+            match_df.loc[match_df[TEAM_ROLE].eq(TEAM_A), cols["team"]]
+            .map(team_key)
+            .isin(LEGACY_TEAM_A)
+            .any()
+        )
     ):
         return "Free Won"
 
@@ -656,7 +726,7 @@ def classify_score_source(
     ].copy()
 
     meaningful_previous = previous_df[
-        previous_df[cols["team"]].notna()
+        previous_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])
         & previous_df[cols["stat1"]].notna()
         & (
             previous_df[cols["team"]]
@@ -730,7 +800,7 @@ def classify_score_source(
         source_row = row
     
         event = str(row[cols["stat1"]]).strip().lower()
-        team = str(row[cols["team"]]).strip().lower()
+        team = team_key(row[cols["team"]])
 
         same_team = team == score_team
         opposition_team = team != score_team
@@ -808,11 +878,11 @@ def classify_score_source(
       
             if return_event:
                 return (
-                    "Opposition Kickout Won",
+                    "Other Team’s Kickout Won",
                     source_row
                 )
 
-            return "Opposition Kickout Won"
+            return "Other Team’s Kickout Won"
 
         # If previous clear possession was opposition and no transfer was logged
         if opposition_team and event in [
@@ -839,9 +909,7 @@ def classify_score_source(
             first_previous[cols["stat1"]]
         ).strip().lower()
 
-        first_previous_team = str(
-            first_previous[cols["team"]]
-        ).strip().lower()
+        first_previous_team = team_key(first_previous[cols["team"]])
 
         first_previous_time = parse_match_minute(
             first_previous[cols["time"]]
@@ -944,8 +1012,67 @@ except UnicodeDecodeError:
     df = pd.read_csv(uploaded, encoding="latin1")
 
 cols = infer_columns(df)
+if df.empty or not cols["team"]:
+    st.info("Upload a CSV with at least one match event and a Team column.")
+    st.stop()
 
-plot_df = df.copy()
+# Keep original values for the filters and source-event detail. Role assignment
+# is per fixture and happens before any filters can hide one side.
+original_match_col = cols["match_no"] or cols["match"]
+if original_match_col:
+    df[MATCH_KEY] = df[original_match_col].fillna("Unlabelled match").astype(str)
+else:
+    df[MATCH_KEY] = "Selected match"
+cols["match_no"] = MATCH_KEY
+fixtures = fixture_teams(df, cols["team"])
+assignments = {key: default_team_roles(names) for key, names in fixtures.items()}
+
+override_key = repr(("role_overrides", uploaded.file_id))
+if override_key not in st.session_state:
+    st.session_state[override_key] = {}
+assignments.update(st.session_state[override_key])
+
+with st.sidebar.expander("Team A / Team B assignment"):
+    st.caption(
+        "Historical files default Ballintubber (or BT) to Team A. Named teams "
+        "without role labels default to first appearance. Check which side was "
+        "recorded from the original Team A perspective before analysing."
+    )
+    fixture = st.selectbox(
+        "Match to check or change", ordered_matches(fixtures),
+        index=len(fixtures) - 1, key=repr(("role_fixture", uploaded.file_id))
+    )
+    names = fixtures[fixture]
+    default_a, default_b = assignments[fixture]
+    options_a = [None, *names]
+    team_a = st.selectbox(
+        TEAM_A, options_a, index=options_a.index(default_a),
+        format_func=lambda key: names[key] if key is not None else "Unassigned",
+        key=repr(("role_a", uploaded.file_id, fixture))
+    )
+    options_b = [None, *(key for key in names if key != team_a)]
+    if default_b == team_a and len(names) == 2:
+        default_b = next(key for key in names if key != team_a)
+    team_b = st.selectbox(
+        TEAM_B, options_b, index=options_b.index(default_b) if default_b in options_b else 0,
+        format_func=lambda key: names[key] if key is not None else "Unassigned",
+        key=repr(("role_b", uploaded.file_id, fixture, team_a))
+    )
+    # Retain overrides when selecting a different match during this session.
+    st.session_state[override_key][fixture] = (team_a, team_b)
+    assignments[fixture] = (team_a, team_b)
+df[TEAM_ROLE] = assign_team_roles(df, cols["team"], assignments)
+if any(len(names) > 2 and None in assignments[key] for key, names in fixtures.items()):
+    st.sidebar.warning("Some matches have more than two team names. Assign both roles explicitly to compare them.")
+
+match_names = {
+    key: (
+        fixtures[key].get(a, "Unassigned"),
+        fixtures[key].get(b, "Unassigned"),
+    )
+    for key, (a, b) in assignments.items()
+}
+
 plot_df = df.copy()
 plot_df["__original_event_number__"] = build_display_number(plot_df, cols["number"])
 
@@ -994,32 +1121,21 @@ with st.sidebar.form("filter_form"):
                 .isin(competition_choices)
             ]
 
-    if cols["match_no"] and cols["team"]:
-        match_info = (
-            plot_df[[cols["match_no"], cols["team"]]]
-            .dropna()
-            .astype(str)
-            .drop_duplicates()
-        )
-
-        match_labels = {}
-        for match_no in sorted(match_info[cols["match_no"]].unique(), key=lambda x: int(x) if x.isdigit() else x):
-            teams_for_match = sorted(match_info[match_info[cols["match_no"]] == match_no][cols["team"]].unique().tolist())
-            opposition = [t for t in teams_for_match if t.lower() != "ballintubber"]
-            opp_text = opposition[0] if opposition else "Unknown"
-            match_labels[f"{match_no} v {opp_text}"] = match_no
-
-        default_match = list(match_labels.keys())[-1]
-
+    available_matches = ordered_matches(plot_df[MATCH_KEY].unique())
+    match_labels = {
+        f"{match} · {match_names[match][0]} v {match_names[match][1]}": match
+        for match in available_matches
+    }
+    if match_labels:
+        match_picker_labels = {key: label for label, key in match_labels.items()}
         match_display_choices = st.multiselect(
-            "Match Number",
-            list(match_labels.keys()),
-            default=[default_match]
+            "Match Number", available_matches, default=[available_matches[-1]],
+            format_func=match_picker_labels.__getitem__,
+            key=repr(("match_filter", uploaded.file_id, tuple(available_matches))),
         )
 
     if match_display_choices:
-        selected_match_nos = [match_labels[label] for label in match_display_choices]
-        plot_df = plot_df[plot_df[cols["match_no"]].astype(str).isin(selected_match_nos)]
+        plot_df = plot_df[plot_df[MATCH_KEY].isin(match_display_choices)]
 
     if cols["team"]:
         teams = sorted([
@@ -1228,15 +1344,10 @@ with tab0:
    
 
     if cols["match_no"] and match_display_choices:
-        selected_match_nos = [
-            match_labels[label]
-            for label in match_display_choices
-        ]
-
         dashboard_df = dashboard_df[
             dashboard_df[cols["match_no"]]
             .astype(str)
-            .isin(selected_match_nos)
+            .isin(match_display_choices)
         ].copy()
 
     # --- Timeline prep after match filter ---
@@ -1255,34 +1366,19 @@ with tab0:
             .str.lower()
         )
 
-    selected_match_text = "Selected Match"
-    if cols["match_no"] and cols["team"] and not dashboard_df.empty:
-        match_nos = dashboard_df[cols["match_no"]].dropna().astype(str).unique().tolist()
-
-        if len(match_nos) == 1:
-            match_no = match_nos[0]
-
-            teams_for_match = (
-                dashboard_df[dashboard_df[cols["match_no"]].astype(str) == match_no][cols["team"]]
-                .dropna()
-                .astype(str)
-                .unique()
-                .tolist()
-            )
-
-            opposition = [
-                t for t in teams_for_match
-                if t.lower() != "ballintubber" and t.lower() not in ["1st half", "2nd half"]
-            ]
-
-            opp_name = opposition[0] if opposition else "Opposition"
-            selected_match_text = f"BALLINTUBBER v {opp_name.upper()}"
-        else:
-            selected_match_text = "MULTIPLE MATCHES SELECTED"
-    bt_goals = 0
-    bt_points = 0
-    opp_goals = 0
-    opp_points = 0
+    selected_match_text = f"{TEAM_A} v {TEAM_B}"
+    dashboard_matches = dashboard_df[MATCH_KEY].unique()
+    if len(dashboard_matches) == 1:
+        name_a, name_b = match_names[dashboard_matches[0]]
+        selected_match_text = f"{TEAM_A}: {name_a} v {TEAM_B}: {name_b}"
+    elif len(dashboard_matches) > 1:
+        selected_match_text += " · Multiple matches selected"
+    team_a_goals = 0
+    team_a_points = 0
+    team_b_goals = 0
+    team_b_points = 0
+    team_a_one_pointers = team_a_two_pointers = 0
+    team_b_one_pointers = team_b_two_pointers = 0
 
     if (
         cols["team"]
@@ -1290,63 +1386,61 @@ with tab0:
         and not dashboard_df.empty
     ):
 
-        score_series = dashboard_df[cols["stat1"]].astype(str).str.lower()
-        team_series = dashboard_df[cols["team"]].astype(str).str.lower()
+        team_series = dashboard_df[TEAM_ROLE]
 
-        bt_df = dashboard_df[
-            team_series == "ballintubber"
+        team_a_df = dashboard_df[
+            team_series.eq(TEAM_A)
         ].copy()
 
-        opp_df = dashboard_df[
-            (team_series != "ballintubber")
-            & (~team_series.isin(["1st half", "2nd half"]))
+        team_b_df = dashboard_df[
+            team_series.eq(TEAM_B)
         ].copy()
 
-        bt_events = bt_df[cols["stat1"]].astype(str).str.lower()
-        opp_events = opp_df[cols["stat1"]].astype(str).str.lower()
+        team_a_events = team_a_df[cols["stat1"]].astype(str).str.lower()
+        team_b_events = team_b_df[cols["stat1"]].astype(str).str.lower()
 
-        bt_goals = bt_events.eq("goal").sum()
-        bt_one_pointers = bt_events.eq("point").sum()
-        bt_two_pointers = bt_events.eq("2 pointer").sum()
+        team_a_goals = team_a_events.eq("goal").sum()
+        team_a_one_pointers = team_a_events.eq("point").sum()
+        team_a_two_pointers = team_a_events.eq("2 pointer").sum()
 
-        bt_points = (
-            bt_one_pointers
-            + (bt_two_pointers * 2)
+        team_a_points = (
+            team_a_one_pointers
+            + (team_a_two_pointers * 2)
         )
 
-        opp_goals = opp_events.eq("goal").sum()
-        opp_one_pointers = opp_events.eq("point").sum()
-        opp_two_pointers = opp_events.eq("2 pointer").sum()
+        team_b_goals = team_b_events.eq("goal").sum()
+        team_b_one_pointers = team_b_events.eq("point").sum()
+        team_b_two_pointers = team_b_events.eq("2 pointer").sum()
 
-        opp_points = (
-            opp_one_pointers
-            + (opp_two_pointers * 2)
+        team_b_points = (
+            team_b_one_pointers
+            + (team_b_two_pointers * 2)
         )
 
     scoreline_text = (
-        f"{bt_goals}-{bt_points} "
+        f"{team_a_goals}-{team_a_points} "
         f"v "
-        f"{opp_goals}-{opp_points}"
+        f"{team_b_goals}-{team_b_points}"
     )
 
-    bt_total_points = (
-        bt_goals * 3
-        + bt_one_pointers
-        + bt_two_pointers * 2
+    team_a_total_points = (
+        team_a_goals * 3
+        + team_a_one_pointers
+        + team_a_two_pointers * 2
     )
 
-    opp_total_points = (
-        opp_goals * 3
-        + opp_one_pointers
-        + opp_two_pointers * 2
+    team_b_total_points = (
+        team_b_goals * 3
+        + team_b_one_pointers
+        + team_b_two_pointers * 2
     )
 
     st.markdown(f"### {selected_match_text}")
     st.markdown(f"#### Score: {scoreline_text}")
     st.caption(
-        f"Score check: Ballintubber {bt_total_points} pts | "
-        f"{opp_display_name if 'opp_display_name' in locals() else 'Opposition'} "
-        f"{opp_total_points} pts"
+        f"Score check: {TEAM_A} {team_a_total_points} pts | "
+        f"{TEAM_B} "
+        f"{team_b_total_points} pts"
     )
 
     st.markdown("---")
@@ -1374,11 +1468,6 @@ with tab0:
     
             if cols["team"] and cols["stat1"] and cols["stat2"]:
     
-                scoring_df["__team_lower__"] = (
-                    scoring_df[cols["team"]]
-                    .astype(str)
-                    .str.lower()
-                )
     
                 scoring_df["__stat1_lower__"] = (
                     scoring_df[cols["stat1"]]
@@ -1393,13 +1482,12 @@ with tab0:
                     .str.strip() != ""
                 )
     
-                bt_scoring_df = scoring_df[
-                    scoring_df["__team_lower__"] == "ballintubber"
+                team_a_scoring_df = scoring_df[
+                    scoring_df[TEAM_ROLE].eq(TEAM_A)
                 ].copy()
     
-                opp_scoring_df = scoring_df[
-                    (scoring_df["__team_lower__"] != "ballintubber")
-                    & (~scoring_df["__team_lower__"].isin(["1st half", "2nd half"]))
+                team_b_scoring_df = scoring_df[
+                    scoring_df[TEAM_ROLE].eq(TEAM_B)
                 ].copy()
     
                 scoring_metrics = [
@@ -1451,86 +1539,82 @@ with tab0:
                 rows = []
     
                 for label, event_name in scoring_metrics:
-                    opp_display_name = (
-                        opp_name if "opp_name" in locals()
-                        else "Opposition"
-                    )
                     
                     rows.append({
-                        "Ballintubber": count_event(bt_scoring_df, event_name),
+                        TEAM_A: count_event(team_a_scoring_df, event_name),
                         "Metric": label,
-                        opp_display_name: count_event(opp_scoring_df, event_name)
+                        TEAM_B: count_event(team_b_scoring_df, event_name)
                     })
     
-                bt_total_shots = count_events(bt_scoring_df, shot_events)
-                opp_total_shots = count_events(opp_scoring_df, shot_events)
+                team_a_total_shots = count_events(team_a_scoring_df, shot_events)
+                team_b_total_shots = count_events(team_b_scoring_df, shot_events)
     
-                bt_scores = count_events(bt_scoring_df, score_events)
-                opp_scores = count_events(opp_scoring_df, score_events)
+                team_a_scores = count_events(team_a_scoring_df, score_events)
+                team_b_scores = count_events(team_b_scoring_df, score_events)
     
-                bt_scores_play = count_from_play(bt_scoring_df, score_events)
-                opp_scores_play = count_from_play(opp_scoring_df, score_events)
+                team_a_scores_play = count_from_play(team_a_scoring_df, score_events)
+                team_b_scores_play = count_from_play(team_b_scoring_df, score_events)
     
-                bt_scores_placed = count_from_placed(bt_scoring_df, score_events)
-                opp_scores_placed = count_from_placed(opp_scoring_df, score_events)
+                team_a_scores_placed = count_from_placed(team_a_scoring_df, score_events)
+                team_b_scores_placed = count_from_placed(team_b_scoring_df, score_events)
     
-                bt_shots_play = count_from_play(bt_scoring_df, shot_events)
-                opp_shots_play = count_from_play(opp_scoring_df, shot_events)
+                team_a_shots_play = count_from_play(team_a_scoring_df, shot_events)
+                team_b_shots_play = count_from_play(team_b_scoring_df, shot_events)
     
-                bt_shots_placed = count_from_placed(bt_scoring_df, shot_events)
-                opp_shots_placed = count_from_placed(opp_scoring_df, shot_events)
+                team_a_shots_placed = count_from_placed(team_a_scoring_df, shot_events)
+                team_b_shots_placed = count_from_placed(team_b_scoring_df, shot_events)
     
                 rows.extend([
                     {
-                        "Ballintubber": bt_total_shots,
+                        TEAM_A: team_a_total_shots,
                         "Metric": "Total Shots",
-                        opp_display_name: opp_total_shots
+                        TEAM_B: team_b_total_shots
                     },
                     {
-                        "Ballintubber": bt_scores,
+                        TEAM_A: team_a_scores,
                         "Metric": "Scores",
-                        opp_display_name: opp_scores
+                        TEAM_B: team_b_scores
                     },
                     {
-                        "Ballintubber": bt_shots_play,
+                        TEAM_A: team_a_shots_play,
                         "Metric": "Shots from Play",
-                        opp_display_name: opp_shots_play
+                        TEAM_B: team_b_shots_play
                     },
                     {
-                        "Ballintubber": bt_scores_play,
+                        TEAM_A: team_a_scores_play,
                         "Metric": "Scores from Play",
-                        opp_display_name: opp_scores_play
+                        TEAM_B: team_b_scores_play
                     },
                     {
-                        "Ballintubber": (
-                            f"{bt_scores_play / bt_shots_play:.0%}"
-                            if bt_shots_play > 0 else "0%"
+                        TEAM_A: (
+                            f"{team_a_scores_play / team_a_shots_play:.0%}"
+                            if team_a_shots_play > 0 else "0%"
                         ),
                         "Metric": "Shot Efficiency from Play",
-                        opp_display_name: (
-                            f"{opp_scores_play / opp_shots_play:.0%}"
-                            if opp_shots_play > 0 else "0%"
+                        TEAM_B: (
+                            f"{team_b_scores_play / team_b_shots_play:.0%}"
+                            if team_b_shots_play > 0 else "0%"
                         )
                     },
                     {
-                        "Ballintubber": bt_shots_placed,
+                        TEAM_A: team_a_shots_placed,
                         "Metric": "Shots from Placed",
-                        opp_display_name: opp_shots_placed
+                        TEAM_B: team_b_shots_placed
                     },
                     {
-                        "Ballintubber": bt_scores_placed,
+                        TEAM_A: team_a_scores_placed,
                         "Metric": "Scores from Placed",
-                        opp_display_name: opp_scores_placed
+                        TEAM_B: team_b_scores_placed
                     },
                     {
-                        "Ballintubber": (
-                            f"{bt_scores_placed / bt_shots_placed:.0%}"
-                            if bt_shots_placed > 0 else "0%"
+                        TEAM_A: (
+                            f"{team_a_scores_placed / team_a_shots_placed:.0%}"
+                            if team_a_shots_placed > 0 else "0%"
                         ),
                         "Metric": "Shot Efficiency from Placed",
-                        opp_display_name: (
-                            f"{opp_scores_placed / opp_shots_placed:.0%}"
-                            if opp_shots_placed > 0 else "0%"
+                        TEAM_B: (
+                            f"{team_b_scores_placed / team_b_shots_placed:.0%}"
+                            if team_b_shots_placed > 0 else "0%"
                         )
                     }
                 ])
@@ -1538,15 +1622,11 @@ with tab0:
 
                 scoring_table = pd.DataFrame(rows)
 
-                opp_display_name = (
-                    opp_name if "opp_name" in locals()
-                    else "Opposition"
-                )
 
                 scoring_table = scoring_table[
                     ~(
-                        (scoring_table["Ballintubber"] == 0)
-                        & (scoring_table[opp_display_name] == 0)
+                        (scoring_table[TEAM_A] == 0)
+                        & (scoring_table[TEAM_B] == 0)
                     )
                 ].copy()
 
@@ -1560,8 +1640,8 @@ with tab0:
                         margin-bottom:12px;
                         text-transform:uppercase;
                     ">
-                        <span>Ballintubber</span>
-                        <span>{opp_display_name}</span>
+                        <span>{TEAM_A}</span>
+                        <span>{TEAM_B}</span>
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -1569,11 +1649,11 @@ with tab0:
 
                 for _, row in scoring_table.iterrows():
                     render_stat_bar(
-                        "Ballintubber",
-                        opp_display_name,
+                        TEAM_A,
+                        TEAM_B,
                         row["Metric"],
-                        row["Ballintubber"],
-                        row[opp_display_name]
+                        row[TEAM_A],
+                        row[TEAM_B]
                     )
     
         
@@ -1593,19 +1673,13 @@ with tab0:
 
             if cols["team"] and cols["stat1"]:
 
-                gp_df["__team_lower__"] = (
-                    gp_df[cols["team"]]
-                    .astype(str)
-                    .str.lower()
-                )
 
-                bt_df = gp_df[
-                    gp_df["__team_lower__"] == "ballintubber"
+                team_a_df = gp_df[
+                    gp_df[TEAM_ROLE].eq(TEAM_A)
                 ].copy()
 
-                opp_df = gp_df[
-                    (gp_df["__team_lower__"] != "ballintubber")
-                    & (~gp_df["__team_lower__"].isin(["1st half", "2nd half"]))
+                team_b_df = gp_df[
+                    gp_df[TEAM_ROLE].eq(TEAM_B)
                 ].copy()
 
                 def calc_team_metrics(team_df):
@@ -1666,20 +1740,20 @@ with tab0:
                         )
                     }
 
-                bt_metrics = calc_team_metrics(bt_df)
-                opp_metrics = calc_team_metrics(opp_df)
+                team_a_metrics = calc_team_metrics(team_a_df)
+                team_b_metrics = calc_team_metrics(team_b_df)
 
-                opp_metrics["to_won"] = bt_metrics["to_lost"]
-                opp_metrics["to_lost"] = bt_metrics["to_won"]
-                opp_metrics["net_to"] = bt_metrics["to_lost"] - bt_metrics["to_won"]
+                team_b_metrics["to_won"] = team_a_metrics["to_lost"]
+                team_b_metrics["to_lost"] = team_a_metrics["to_won"]
+                team_b_metrics["net_to"] = team_a_metrics["to_lost"] - team_a_metrics["to_won"]
 
                 comparison_df = pd.DataFrame({
-                    "Ballintubber": [
-                        bt_metrics["to_won"],
-                        bt_metrics["frees_conceded"],
-                        bt_metrics["yellow_cards"],
-                        bt_metrics["black_cards"],
-                        bt_metrics["red_cards"]
+                    TEAM_A: [
+                        team_a_metrics["to_won"],
+                        team_a_metrics["frees_conceded"],
+                        team_a_metrics["yellow_cards"],
+                        team_a_metrics["black_cards"],
+                        team_a_metrics["red_cards"]
                     ],
                     "Metric": [
                         "TO Won",
@@ -1688,17 +1762,17 @@ with tab0:
                         "Black Cards",
                         "Red Cards"
                     ],
-                    opp_name if "opp_name" in locals() else "Opposition": [
-                        opp_metrics["to_won"],
-                        opp_metrics["frees_conceded"],
-                        opp_metrics["yellow_cards"],
-                        opp_metrics["black_cards"],
-                        opp_metrics["red_cards"]
+                    TEAM_B: [
+                        team_b_metrics["to_won"],
+                        team_b_metrics["frees_conceded"],
+                        team_b_metrics["yellow_cards"],
+                        team_b_metrics["black_cards"],
+                        team_b_metrics["red_cards"]
                     ]
                 })
-                comparison_df["Ballintubber"] = comparison_df["Ballintubber"].astype(str)
-                comparison_df[opp_name if "opp_name" in locals() else "Opposition"] = (
-                    comparison_df[opp_name if "opp_name" in locals() else "Opposition"].astype(str)
+                comparison_df[TEAM_A] = comparison_df[TEAM_A].astype(str)
+                comparison_df[TEAM_B] = (
+                    comparison_df[TEAM_B].astype(str)
                 )
                 general_play_visibility = {
                     "TO Won": show_to_won,
@@ -1712,10 +1786,6 @@ with tab0:
                     comparison_df["Metric"].map(general_play_visibility).fillna(True)
                 ].copy()
 
-        opp_display_name = (
-            opp_name if "opp_name" in locals()
-            else "Opposition"
-        )
 
         st.markdown(
             f"""
@@ -1727,8 +1797,8 @@ with tab0:
                 margin-bottom:6px;
                 text-transform:uppercase;
             ">
-                <span>Ballintubber</span>
-                <span>{opp_display_name}</span>
+                <span>{TEAM_A}</span>
+                <span>{TEAM_B}</span>
             </div>
             """,
             unsafe_allow_html=True
@@ -1736,11 +1806,11 @@ with tab0:
 
         for _, row in comparison_df.iterrows():
             render_stat_bar(
-                "Ballintubber",
-                opp_display_name,
+                TEAM_A,
+                TEAM_B,
                 row["Metric"],
-                row["Ballintubber"],
-                row[opp_display_name]
+                row[TEAM_A],
+                row[TEAM_B]
             )
 
         st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
@@ -1828,47 +1898,28 @@ with tab0:
                 ["Player", "Score"]
             ].reset_index(drop=True)
 
-        bt_scorers = build_team_scorers(
+        team_a_scorers = build_team_scorers(
             scorers_df[
-                scorers_df[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+                scorers_df[TEAM_ROLE].eq(TEAM_A)
             ].copy()
         )
 
-        opp_scorers = build_team_scorers(
-            scorers_df[
-                (
-                    scorers_df[cols["team"]]
-                    .astype(str)
-                    .str.lower()
-                    .ne("ballintubber")
-                )
-                & (
-                    ~scorers_df[cols["team"]]
-                    .astype(str)
-                    .str.lower()
-                    .isin([
-                        "1st half",
-                        "2nd half"
-                    ])
-                )
-            ].copy()
+        team_b_scorers = build_team_scorers(
+            scorers_df[scorers_df[TEAM_ROLE].eq(TEAM_B)].copy()
         )
 
         scorers_display = pd.concat(
             [
-                bt_scorers.rename(
+                team_a_scorers.rename(
                     columns={
-                        "Player": "Ballintubber",
-                        "Score": "BT Score"
+                        "Player": TEAM_A,
+                        "Score": "Team A Score"
                     }
                 ),
-                opp_scorers.rename(
+                team_b_scorers.rename(
                     columns={
-                        "Player": opp_display_name,
-                        "Score": "Opp Score"
+                        "Player": TEAM_B,
+                        "Score": "Team B Score"
                     }
                 )
             ],
@@ -1915,16 +1966,12 @@ with tab0:
                     .str.contains("kick ?out", na=False)
                 ]
     
+                ko_df = ko_df[ko_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])].copy()
                 if not ko_df.empty:
     
-                    ko_df["__team_lower__"] = (
-                        ko_df[cols["team"]]
-                        .astype(str)
-                        .str.lower()
-                    )
     
-                    ko_df["__is_ball__"] = (
-                        ko_df["__team_lower__"] == "ballintubber"
+                    ko_df["__is_team_a__"] = (
+                        ko_df[TEAM_ROLE].eq(TEAM_A)
                     )
     
                     ko_df["__is_won__"] = (
@@ -1937,73 +1984,69 @@ with tab0:
                         .str.contains("lost", na=False)
                     )
     
-                    bt_total = ko_df["__is_ball__"].sum()
-                    bt_won = (
-                        ko_df["__is_ball__"]
+                    team_a_total = ko_df["__is_team_a__"].sum()
+                    team_a_won = (
+                        ko_df["__is_team_a__"]
                         & ko_df["__is_won__"]
                     ).sum()
-                    bt_lost = bt_total - bt_won
-                    bt_short = (
-                        ko_df["__is_ball__"]
+                    team_a_lost = team_a_total - team_a_won
+                    team_a_short = (
+                        ko_df["__is_team_a__"]
                         & (pd.to_numeric(ko_df[cols["y"]], errors="coerce") >= 0)
                         & (pd.to_numeric(ko_df[cols["y"]], errors="coerce") <= 35)
                     ).sum()
 
-                    bt_long = bt_total - bt_short
+                    team_a_long = team_a_total - team_a_short
 
-                    bt_long = (
-                        ko_df["__is_ball__"]
+                    team_a_long = (
+                        ko_df["__is_team_a__"]
                         & ko_df[cols["stat2"]].astype(str).str.lower().eq("long")
                     ).sum()
-                    bt_retention = (
-                        bt_won / bt_total
-                        if bt_total > 0 else 0
+                    team_a_retention = (
+                        team_a_won / team_a_total
+                        if team_a_total > 0 else 0
                     )
     
-                    opp_total = (~ko_df["__is_ball__"]).sum()
+                    team_b_total = (~ko_df["__is_team_a__"]).sum()
     
-                    opp_won = (
-                        (~ko_df["__is_ball__"])
+                    team_b_won = (
+                        (~ko_df["__is_team_a__"])
                         & ko_df["__is_lost__"]
                     ).sum()
     
-                    opp_lost = opp_total - opp_won
-                    opp_short = (
-                        (~ko_df["__is_ball__"])
+                    team_b_lost = team_b_total - team_b_won
+                    team_b_short = (
+                        (~ko_df["__is_team_a__"])
                         & (pd.to_numeric(ko_df[cols["y"]], errors="coerce") >= 65)
                         & (pd.to_numeric(ko_df[cols["y"]], errors="coerce") <= 100)
                     ).sum()
 
-                    opp_long = opp_total - opp_short
+                    team_b_long = team_b_total - team_b_short
 
-                    opp_long = (
-                        (~ko_df["__is_ball__"])
+                    team_b_long = (
+                        (~ko_df["__is_team_a__"])
                         & ko_df[cols["stat2"]].astype(str).str.lower().eq("long")
                     ).sum()
-                    opp_retention = (
-                        opp_won / opp_total
-                        if opp_total > 0 else 0
+                    team_b_retention = (
+                        team_b_won / team_b_total
+                        if team_b_total > 0 else 0
                     )
     
-                    opp_display_name = (
-                        opp_name if "opp_name" in locals()
-                        else "Opposition"
-                    )
     
-                    # Opposition kickouts are already recorded from the opposition perspective
-                    opp_won = (
-                        (~ko_df["__is_ball__"])
+                    # Team B kickouts are recorded from the kicking team’s perspective
+                    team_b_won = (
+                        (~ko_df["__is_team_a__"])
                         & ko_df["__is_won__"]
                     ).sum()
 
-                    opp_lost = (
-                        (~ko_df["__is_ball__"])
+                    team_b_lost = (
+                        (~ko_df["__is_team_a__"])
                         & ko_df["__is_lost__"]
                     ).sum()
 
-                    opp_retention = (
-                        opp_won / opp_total
-                        if opp_total > 0 else 0
+                    team_b_retention = (
+                        team_b_won / team_b_total
+                        if team_b_total > 0 else 0
                     )
 
                     y_vals = pd.to_numeric(ko_df[cols["y"]], errors="coerce")
@@ -2011,73 +2054,73 @@ with tab0:
                     short_zone_pct = (43.0 / 145.0) * 100.0
                     far_short_start = 100.0 - short_zone_pct
 
-                    bt_short_mask = (
-                        ko_df["__is_ball__"]
+                    team_a_short_mask = (
+                        ko_df["__is_team_a__"]
                         & (y_vals >= 0)
                         & (y_vals <= short_zone_pct)
                     )
 
-                    bt_long_mask = (
-                        ko_df["__is_ball__"]
+                    team_a_long_mask = (
+                        ko_df["__is_team_a__"]
                         & (y_vals > short_zone_pct)
                         & (y_vals <= 100)
                     )
 
-                    opp_short_mask = (
-                        (~ko_df["__is_ball__"])
+                    team_b_short_mask = (
+                        (~ko_df["__is_team_a__"])
                         & (y_vals >= far_short_start)
                         & (y_vals <= 100)
                     )
 
-                    opp_long_mask = (
-                        (~ko_df["__is_ball__"])
+                    team_b_long_mask = (
+                        (~ko_df["__is_team_a__"])
                         & (y_vals >= 0)
                         & (y_vals < far_short_start)
                     )
 
-                    bt_short = bt_short_mask.sum()
-                    bt_long = bt_long_mask.sum()
-                    opp_short = opp_short_mask.sum()
-                    opp_long = opp_long_mask.sum()
+                    team_a_short = team_a_short_mask.sum()
+                    team_a_long = team_a_long_mask.sum()
+                    team_b_short = team_b_short_mask.sum()
+                    team_b_long = team_b_long_mask.sum()
 
-                    bt_short_won = (
-                        bt_short_mask
+                    team_a_short_won = (
+                        team_a_short_mask
                         & ko_df["__is_won__"]
                     ).sum()
 
-                    bt_long_won = (
-                        bt_long_mask
+                    team_a_long_won = (
+                        team_a_long_mask
                         & ko_df["__is_won__"]
                     ).sum()
 
-                    opp_short_won = (
-                        opp_short_mask
+                    team_b_short_won = (
+                        team_b_short_mask
                         & ko_df["__is_won__"]
                     ).sum()
 
-                    opp_long_won = (
-                        opp_long_mask
+                    team_b_long_won = (
+                        team_b_long_mask
                         & ko_df["__is_won__"]
                     ).sum()
 
               
-                    bt_short_retention = (
-                        bt_short_won / bt_short
-                        if bt_short > 0 else 0
+                    team_a_short_retention = (
+                        team_a_short_won / team_a_short
+                        if team_a_short > 0 else 0
                     )
 
-                    opp_short_retention = (
-                        opp_short_won / opp_short
-                        if opp_short > 0 else 0
+                    team_b_short_retention = (
+                        team_b_short_won / team_b_short
+                        if team_b_short > 0 else 0
                     )
 
                     kickout_table = pd.DataFrame({
-                        "Ballintubber": [
-                            bt_total,
-                            bt_won,
-                            bt_lost,
-                            f"{bt_retention:.0%}",
-                            f"{bt_short_won} / {bt_short} ({bt_short_retention:.0%})"
+                        TEAM_A: [
+                            team_a_total,
+                            team_a_won,
+                            team_a_lost,
+                            f"{team_a_retention:.0%}",
+                            f"{team_a_short_won} / {team_a_short} ({team_a_short_retention:.0%})"
                         ],
                         "Metric": [
                             "  Total",
@@ -2086,12 +2129,12 @@ with tab0:
                             "  Retention",
                             "  Short Kickouts"
                         ],
-                        opp_display_name: [
-                            opp_total,
-                            opp_won,
-                            opp_lost,
-                            f"{opp_retention:.0%}",
-                            f"{opp_short_won} / {opp_short} ({opp_short_retention:.0%})"
+                        TEAM_B: [
+                            team_b_total,
+                            team_b_won,
+                            team_b_lost,
+                            f"{team_b_retention:.0%}",
+                            f"{team_b_short_won} / {team_b_short} ({team_b_short_retention:.0%})"
                         ]
                     })
                     if not show_short_kickouts:
@@ -2109,8 +2152,8 @@ with tab0:
                             margin-bottom:6px;
                             text-transform:uppercase;
                         ">
-                            <span>Ballintubber</span>
-                            <span>{opp_display_name}</span>
+                            <span>{TEAM_A}</span>
+                            <span>{TEAM_B}</span>
                         </div>
                         """,
                         unsafe_allow_html=True
@@ -2118,11 +2161,11 @@ with tab0:
 
                     for _, row in kickout_table.iterrows():
                         render_stat_bar(
-                            "Ballintubber",
-                            opp_display_name,
+                            TEAM_A,
+                            TEAM_B,
                             row["Metric"].strip(),
-                            row["Ballintubber"],
-                            row[opp_display_name]
+                            row[TEAM_A],
+                            row[TEAM_B]
                         )
                 
                 else:
@@ -2130,15 +2173,12 @@ with tab0:
                     
                 st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
     
-                st.markdown("### Own Kickout Receivers")
+                st.markdown("### Team A Kickout Receivers")
     
                 ko_receivers_df = dashboard_df.copy()
     
                 ko_receivers_df = ko_receivers_df[
-                    ko_receivers_df[cols["team"]]
-                    .astype(str)
-                    .str.lower()
-                    .eq("ballintubber")
+                    ko_receivers_df[TEAM_ROLE].eq(TEAM_A)
                 ].copy()
     
                 ko_receivers_df["__stat1_lower__"] = (
@@ -2268,50 +2308,38 @@ with tab0:
             h1_scores["__score_event__"].isin(miss_events_timeline)
         ].copy()
         
-        bt_scores_h1 = h1_score_only[
-            h1_score_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_a_scores_h1 = h1_score_only[
+            h1_score_only[TEAM_ROLE].eq(TEAM_A)
         ].copy()
         
-        opp_scores_h1 = h1_score_only[
-            ~h1_score_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_b_scores_h1 = h1_score_only[
+            h1_score_only[TEAM_ROLE].eq(TEAM_B)
         ].copy()
         
-        bt_misses_h1 = h1_miss_only[
-            h1_miss_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_a_misses_h1 = h1_miss_only[
+            h1_miss_only[TEAM_ROLE].eq(TEAM_A)
         ].copy()
         
-        opp_misses_h1 = h1_miss_only[
-            ~h1_miss_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_b_misses_h1 = h1_miss_only[
+            h1_miss_only[TEAM_ROLE].eq(TEAM_B)
         ].copy()
         fig_timeline_h1.add_trace(
             go.Scatter(
-                x=bt_scores_h1["__minute__"],
-                y=[1] * len(bt_scores_h1),
+                x=team_a_scores_h1["__minute__"],
+                y=[1] * len(team_a_scores_h1),
                 mode="markers",
                 marker=dict(
                     size=9,
-                    color=bt_scores_h1["marker_colour"],
+                    color=team_a_scores_h1["marker_colour"],
                     line=dict(color="#444444", width=1)
                 ),
-                name="BT Scores",
-                hovertext=bt_scores_h1[cols["player"]],
+                name="Team A Scores",
+                hovertext=team_a_scores_h1[cols["player"]],
                 hoverinfo="text"
             )
         )
-        bt_misses_h1["__miss_text__"] = (
-            bt_misses_h1["__score_event__"]
+        team_a_misses_h1["__miss_text__"] = (
+            team_a_misses_h1["__score_event__"]
             .apply(lambda x: "$" if "short" in str(x).lower() else "")
         )
 
@@ -2323,98 +2351,86 @@ with tab0:
             h1_scores["__score_event__"].isin(miss_events_timeline)
         ].copy()
         
-        bt_scores_h1 = h1_score_only[
-            h1_score_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_a_scores_h1 = h1_score_only[
+            h1_score_only[TEAM_ROLE].eq(TEAM_A)
         ].copy()
         
-        opp_scores_h1 = h1_score_only[
-            ~h1_score_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_b_scores_h1 = h1_score_only[
+            h1_score_only[TEAM_ROLE].eq(TEAM_B)
         ].copy()
         
-        bt_misses_h1 = h1_miss_only[
-            h1_miss_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_a_misses_h1 = h1_miss_only[
+            h1_miss_only[TEAM_ROLE].eq(TEAM_A)
         ].copy()
         
-        opp_misses_h1 = h1_miss_only[
-            ~h1_miss_only[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+        team_b_misses_h1 = h1_miss_only[
+            h1_miss_only[TEAM_ROLE].eq(TEAM_B)
         ].copy()
 
-        bt_misses_h1["__miss_text__"] = (
-            bt_misses_h1["__score_event__"]
+        team_a_misses_h1["__miss_text__"] = (
+            team_a_misses_h1["__score_event__"]
             .apply(lambda x: "$" if "short" in str(x).lower() else "")
         )
 
-        opp_misses_h1["__miss_text__"] = (
-            opp_misses_h1["__score_event__"]
+        team_b_misses_h1["__miss_text__"] = (
+            team_b_misses_h1["__score_event__"]
             .apply(lambda x: "$" if "short" in str(x).lower() else "")
         )
 
         fig_timeline_h1.add_trace(
             go.Scatter(
-                x=bt_misses_h1["__minute__"],
-                y=[1] * len(bt_misses_h1),
+                x=team_a_misses_h1["__minute__"],
+                y=[1] * len(team_a_misses_h1),
                 mode="markers+text",
-                text=bt_misses_h1["__miss_text__"],
+                text=team_a_misses_h1["__miss_text__"],
                 textposition="middle center",
                 textfont=dict(size=9, color="#888888"),
                 marker=dict(
                     size=6,
                     color="#888888",
-                    symbol=bt_misses_h1["__score_event__"].apply(
+                    symbol=team_a_misses_h1["__score_event__"].apply(
                         lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                     )
                 ),
-                name="BT Misses",
-                hovertext=bt_misses_h1[cols["stat1"]],
+                name="Team A Misses",
+                hovertext=team_a_misses_h1[cols["stat1"]],
                 hoverinfo="text"
             )
         )
 
         fig_timeline_h1.add_trace(
             go.Scatter(
-                x=opp_scores_h1["__minute__"],
-                y=[2] * len(opp_scores_h1),
+                x=team_b_scores_h1["__minute__"],
+                y=[2] * len(team_b_scores_h1),
                 mode="markers",
                 marker=dict(
                     size=9,
-                    color=opp_scores_h1["marker_colour"],
+                    color=team_b_scores_h1["marker_colour"],
                     line=dict(color="#444444", width=1)
                 ),
-                name="Opp Scores",
-                hovertext=opp_scores_h1[cols["player"]],
+                name="Team B Scores",
+                hovertext=team_b_scores_h1[cols["player"]],
                 hoverinfo="text"
             )
         )
 
         fig_timeline_h1.add_trace(
             go.Scatter(
-                x=opp_misses_h1["__minute__"],
-                y=[2] * len(opp_misses_h1),
+                x=team_b_misses_h1["__minute__"],
+                y=[2] * len(team_b_misses_h1),
                 mode="markers+text",
-                text=opp_misses_h1["__miss_text__"],
+                text=team_b_misses_h1["__miss_text__"],
                 textposition="middle center",
                 textfont=dict(size=9, color="#888888"),
                 marker=dict(
                     size=6,
                     color="#888888",
-                    symbol=opp_misses_h1["__score_event__"].apply(
+                    symbol=team_b_misses_h1["__score_event__"].apply(
                         lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                     )
                 ),
-                name="Opp Misses",
-                hovertext=opp_misses_h1[cols["stat1"]],
+                name="Team B Misses",
+                hovertext=team_b_misses_h1[cols["stat1"]],
                 hoverinfo="text"
             )
         )
@@ -2447,54 +2463,48 @@ with tab0:
     )
     )    
 
-    bt_kickouts_h1 = h1_kickouts[
-        h1_kickouts[cols["team"]]
-        .astype(str)
-        .str.lower()
-        .eq("ballintubber")
+    team_a_kickouts_h1 = h1_kickouts[
+        h1_kickouts[TEAM_ROLE].eq(TEAM_A)
     ]
 
-    opp_kickouts_h1 = h1_kickouts[
-        ~h1_kickouts[cols["team"]]
-        .astype(str)
-        .str.lower()
-        .eq("ballintubber")
+    team_b_kickouts_h1 = h1_kickouts[
+        h1_kickouts[TEAM_ROLE].eq(TEAM_B)
     ]
 
     fig_timeline_h1.add_trace(
         go.Scatter(
-            x=bt_kickouts_h1["__minute__"],
-            y=[3] * len(bt_kickouts_h1),
+            x=team_a_kickouts_h1["__minute__"],
+            y=[3] * len(team_a_kickouts_h1),
             mode="markers",
             marker=dict(
                 size=9,
                 color="blue",
-                symbol=bt_kickouts_h1["kickout_symbol"],
+                symbol=team_a_kickouts_h1["kickout_symbol"],
                 line=dict(color="#444444", width=1)
             ),
-            name="BT Kickouts",
-            hovertext=bt_kickouts_h1[cols["stat1"]],
+            name="Team A Kickouts",
+            hovertext=team_a_kickouts_h1[cols["stat1"]],
             hoverinfo="text"
         )
     )
 
     fig_timeline_h1.add_trace(
         go.Scatter(
-            x=opp_kickouts_h1["__minute__"],
-            y=[4] * len(opp_kickouts_h1),
+            x=team_b_kickouts_h1["__minute__"],
+            y=[4] * len(team_b_kickouts_h1),
             mode="markers",
             marker=dict(
                 size=9,
                 color="purple",
-                symbol=opp_kickouts_h1["kickout_symbol"],
+                symbol=team_b_kickouts_h1["kickout_symbol"],
                 line=dict(color="#444444", width=1)
             ),
-            name="Opp Kickouts",
-            hovertext=opp_kickouts_h1[cols["stat1"]],
+            name="Team B Kickouts",
+            hovertext=team_b_kickouts_h1[cols["stat1"]],
             hoverinfo="text"
         )
     )
-    # --- First half turnovers from Ballintubber perspective ---
+    # --- First half turnovers from Team A perspective ---
     h1_turnovers = timeline_df.copy()
 
     h1_turnovers = h1_turnovers[
@@ -2562,10 +2572,10 @@ with tab0:
             tickmode="array",
             tickvals=[1, 2, 3, 4, 5],
             ticktext=[
-                "BT Scores",
-                "Opp Scores",
-                "BT Kickouts",
-                "Opp Kickouts",
+                "Team A Scores",
+                "Team B Scores",
+                "Team A Kickouts",
+                "Team B Kickouts",
                 "Turnovers"
             ],
             range=[0.5, 5.5]
@@ -2638,112 +2648,100 @@ with tab0:
                 h2_scores["__score_event__"].isin(miss_events_timeline)
             ].copy()
             
-            bt_scores_h2 = h2_score_only[
-                h2_score_only[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_a_scores_h2 = h2_score_only[
+                h2_score_only[TEAM_ROLE].eq(TEAM_A)
             ].copy()
             
-            opp_scores_h2 = h2_score_only[
-                ~h2_score_only[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_b_scores_h2 = h2_score_only[
+                h2_score_only[TEAM_ROLE].eq(TEAM_B)
             ].copy()
             
-            bt_misses_h2 = h2_miss_only[
-                h2_miss_only[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_a_misses_h2 = h2_miss_only[
+                h2_miss_only[TEAM_ROLE].eq(TEAM_A)
             ].copy()
             
-            opp_misses_h2 = h2_miss_only[
-                ~h2_miss_only[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_b_misses_h2 = h2_miss_only[
+                h2_miss_only[TEAM_ROLE].eq(TEAM_B)
             ].copy()
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=bt_scores_h2["__minute__"],
-                    y=[1] * len(bt_scores_h2),
+                    x=team_a_scores_h2["__minute__"],
+                    y=[1] * len(team_a_scores_h2),
                     mode="markers",
                     marker=dict(
                         size=9,
-                        color=bt_scores_h2["marker_colour"],
+                        color=team_a_scores_h2["marker_colour"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="BT Scores",
-                    hovertext=bt_scores_h2[cols["player"]],
+                    name="Team A Scores",
+                    hovertext=team_a_scores_h2[cols["player"]],
                     hoverinfo="text"
                 )
             )
-            bt_misses_h2["__miss_text__"] = (
-                bt_misses_h2["__score_event__"]
+            team_a_misses_h2["__miss_text__"] = (
+                team_a_misses_h2["__score_event__"]
                 .apply(lambda x: "$" if "short" in str(x).lower() else "")
             )
 
-            opp_misses_h2["__miss_text__"] = (
-                opp_misses_h2["__score_event__"]
+            team_b_misses_h2["__miss_text__"] = (
+                team_b_misses_h2["__score_event__"]
                 .apply(lambda x: "$" if "short" in str(x).lower() else "")
             )
 
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=bt_misses_h2["__minute__"],
-                    y=[1] * len(bt_misses_h2),
+                    x=team_a_misses_h2["__minute__"],
+                    y=[1] * len(team_a_misses_h2),
                     mode="markers+text",
-                    text=bt_misses_h2["__miss_text__"],
+                    text=team_a_misses_h2["__miss_text__"],
                     textposition="middle center",
                     textfont=dict(size=9, color="#888888"),
                     marker=dict(
                         size=6,
                         color="#888888",
-                        symbol=bt_misses_h2["__score_event__"].apply(
+                        symbol=team_a_misses_h2["__score_event__"].apply(
                             lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                         )
                     ),
-                    name="BT Misses",
-                    hovertext=bt_misses_h2[cols["stat1"]],
+                    name="Team A Misses",
+                    hovertext=team_a_misses_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
             )
 
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=opp_scores_h2["__minute__"],
-                    y=[2] * len(opp_scores_h2),
+                    x=team_b_scores_h2["__minute__"],
+                    y=[2] * len(team_b_scores_h2),
                     mode="markers",
                     marker=dict(
                         size=9,
-                        color=opp_scores_h2["marker_colour"],
+                        color=team_b_scores_h2["marker_colour"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Opp Scores",
-                    hovertext=opp_scores_h2[cols["player"]],
+                    name="Team B Scores",
+                    hovertext=team_b_scores_h2[cols["player"]],
                     hoverinfo="text"
                 )
             )
 
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=opp_misses_h2["__minute__"],
-                    y=[2] * len(opp_misses_h2),
+                    x=team_b_misses_h2["__minute__"],
+                    y=[2] * len(team_b_misses_h2),
                     mode="markers+text",
-                    text=opp_misses_h2["__miss_text__"],
+                    text=team_b_misses_h2["__miss_text__"],
                     textposition="middle center",
                     textfont=dict(size=9, color="#888888"),
                     marker=dict(
                         size=6,
                         color="#888888",
-                        symbol=opp_misses_h2["__score_event__"].apply(
+                        symbol=team_b_misses_h2["__score_event__"].apply(
                             lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                         )
                     ),
-                    name="Opp Misses",
-                    hovertext=opp_misses_h2[cols["stat1"]],
+                    name="Team B Misses",
+                    hovertext=team_b_misses_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
             )
@@ -2778,55 +2776,49 @@ with tab0:
                 )
             )
 
-            bt_kickouts_h2 = h2_kickouts[
-                h2_kickouts[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_a_kickouts_h2 = h2_kickouts[
+                h2_kickouts[TEAM_ROLE].eq(TEAM_A)
             ]
 
-            opp_kickouts_h2 = h2_kickouts[
-                ~h2_kickouts[cols["team"]]
-                .astype(str)
-                .str.lower()
-                .eq("ballintubber")
+            team_b_kickouts_h2 = h2_kickouts[
+                h2_kickouts[TEAM_ROLE].eq(TEAM_B)
             ]
 
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=bt_kickouts_h2["__minute__"],
-                    y=[3] * len(bt_kickouts_h2),
+                    x=team_a_kickouts_h2["__minute__"],
+                    y=[3] * len(team_a_kickouts_h2),
                     mode="markers",
                     marker=dict(
                         size=9,
                         color="blue",
-                        symbol=bt_kickouts_h2["kickout_symbol"],
+                        symbol=team_a_kickouts_h2["kickout_symbol"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="BT Kickouts",
-                    hovertext=bt_kickouts_h2[cols["stat1"]],
+                    name="Team A Kickouts",
+                    hovertext=team_a_kickouts_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
             )
 
             fig_timeline_h2.add_trace(
                 go.Scatter(
-                    x=opp_kickouts_h2["__minute__"],
-                    y=[4] * len(opp_kickouts_h2),
+                    x=team_b_kickouts_h2["__minute__"],
+                    y=[4] * len(team_b_kickouts_h2),
                     mode="markers",
                     marker=dict(
                         size=9,
                         color="purple",
-                        symbol=opp_kickouts_h2["kickout_symbol"],
+                        symbol=team_b_kickouts_h2["kickout_symbol"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Opp Kickouts",
-                    hovertext=opp_kickouts_h2[cols["stat1"]],
+                    name="Team B Kickouts",
+                    hovertext=team_b_kickouts_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
             )
 
-            # --- Second half turnovers from Ballintubber perspective ---
+            # --- Second half turnovers from Team A perspective ---
             h2_turnovers = timeline_df.copy()
 
             h2_turnovers = h2_turnovers[
@@ -2890,10 +2882,10 @@ with tab0:
                     tickmode="array",
                     tickvals=[1, 2, 3, 4, 5],
                     ticktext=[
-                        "BT Scores",
-                        "Opp Scores",
-                        "BT Kickouts",
-                        "Opp Kickouts",
+                        "Team A Scores",
+                        "Team B Scores",
+                        "Team A Kickouts",
+                        "Team B Kickouts",
                         "Turnovers"
                     ],
                     range=[0.5, 5.5]
@@ -2945,10 +2937,7 @@ with tab1:
         shot_table_df = analysis_df.copy()
 
         shot_table_df = shot_table_df[
-            shot_table_df[cols["team"]]
-            .astype(str)
-            .str.lower()
-            .eq("ballintubber")
+            shot_table_df[TEAM_ROLE].eq(TEAM_A)
         ].copy()
 
         shot_table_df["__player_clean__"] = (
@@ -3427,19 +3416,8 @@ with tab2:
 
     scoring_df = plot_df.copy()
 
-    scoring_df = scoring_df[
-        scoring_df[cols["team"]].astype(str).str.lower().isin(
-            ["ballintubber"] + [
-                t.lower()
-                for t in df[cols["team"]].dropna().astype(str).unique().tolist()
-                if t.lower() != "ballintubber" and t.lower() not in ["1st half", "2nd half"]
-            ]
-        )
-    ].copy()
-
-    scoring_df["__team_group__"] = scoring_df[cols["team"]].astype(str).str.lower().apply(
-        lambda x: "Ballintubber" if x == "ballintubber" else "Opposition"
-    )
+    scoring_df = scoring_df[scoring_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])].copy()
+    scoring_df["__team_group__"] = scoring_df[TEAM_ROLE]
 
     scoring_event_series = scoring_df[cols["stat1"]].astype(str).str.lower()
     score_mask = scoring_event_series.isin(score_events)
@@ -3467,18 +3445,18 @@ with tab2:
         overall_summary["Efficiency"] = pd.Series(dtype=float)
         y_max = 1
 
-    has_ball = (overall_summary["__team_group__"] == "Ballintubber").any()
-    has_opp = (overall_summary["__team_group__"] == "Opposition").any()
+    has_team_a = (overall_summary["__team_group__"] == TEAM_A).any()
+    has_team_b = (overall_summary["__team_group__"] == TEAM_B).any()
 
     col1, col2 = st.columns(2)
 
-    if not has_ball and not has_opp:
+    if not has_team_a and not has_team_b:
         st.info("No scoring data available for the current filters.")
 
     with col1:
-        if has_ball:
-            ballintubber_summary = overall_summary[
-                overall_summary["__team_group__"] == "Ballintubber"
+        if has_team_a:
+            team_a_summary = overall_summary[
+                overall_summary["__team_group__"] == TEAM_A
             ].melt(
                 id_vars="__team_group__",
                 value_vars=["Shots", "Scores", "Misses"],
@@ -3487,11 +3465,11 @@ with tab2:
             )
 
             fig_ball = px.bar(
-                ballintubber_summary,
+                team_a_summary,
                 x="Metric",
                 y="Count",
                 text="Count",
-                title="Ballintubber Scoring Summary",
+                title="Team A Scoring Summary",
                 color="Metric",
                 color_discrete_map={
                     "Shots": "#1f77b4",
@@ -3501,7 +3479,7 @@ with tab2:
             )
 
             ball_eff = overall_summary.loc[
-                overall_summary["__team_group__"] == "Ballintubber", "Efficiency"
+                overall_summary["__team_group__"] == TEAM_A, "Efficiency"
             ].iloc[0]
 
             fig_ball.add_annotation(
@@ -3532,9 +3510,9 @@ with tab2:
             st.plotly_chart(fig_ball, use_container_width=True)
 
     with col2:
-        if has_opp:
-            opp_summary = overall_summary[
-                overall_summary["__team_group__"] == "Opposition"
+        if has_team_b:
+            team_b_summary = overall_summary[
+                overall_summary["__team_group__"] == TEAM_B
             ].melt(
                 id_vars="__team_group__",
                 value_vars=["Shots", "Scores", "Misses"],
@@ -3543,11 +3521,11 @@ with tab2:
             )
 
             fig_opp = px.bar(
-                opp_summary,
+                team_b_summary,
                 x="Metric",
                 y="Count",
                 text="Count",
-                title="Opposition Scoring Summary",
+                title="Team B Scoring Summary",
                 color="Metric",
                 color_discrete_map={
                     "Shots": "#1f77b4",
@@ -3556,8 +3534,8 @@ with tab2:
                 }
             )
 
-            opp_eff = overall_summary.loc[
-                overall_summary["__team_group__"] == "Opposition", "Efficiency"
+            team_b_eff = overall_summary.loc[
+                overall_summary["__team_group__"] == TEAM_B, "Efficiency"
             ].iloc[0]
 
             fig_opp.add_annotation(
@@ -3565,7 +3543,7 @@ with tab2:
                 y=1.12,
                 xref="paper",
                 yref="paper",
-                text=f"Efficiency: {opp_eff:.0%}",
+                text=f"Efficiency: {team_b_eff:.0%}",
                 showarrow=False,
                 font=dict(size=16)
             )
@@ -3622,7 +3600,7 @@ with tab2:
 
     if cols["match_no"] and cols["stat1"] and cols["team"]:
         shot_df = plot_df.copy()
-        shot_df = shot_df[shot_df[cols["team"]].astype(str).str.lower() == "ballintubber"]
+        shot_df = shot_df[shot_df[TEAM_ROLE].eq(TEAM_A)]
 
         event_series = shot_df[cols["stat1"]].astype(str).str.lower()
 
@@ -3651,12 +3629,14 @@ with tab2:
             .reset_index(name="count")
         )
 
+        summary = sort_match_rows(summary)
         efficiency_summary = (
             summary.pivot(index=cols["match_no"], columns="measure", values="count")
             .fillna(0)
             .reset_index()
         )
 
+        efficiency_summary = sort_match_rows(efficiency_summary)
         if "Scores" not in efficiency_summary.columns:
             efficiency_summary["Scores"] = 0
         if "Shots" not in efficiency_summary.columns:
@@ -3678,7 +3658,7 @@ with tab2:
             color="measure",
             barmode="group",
             category_orders={"measure": ["Shots", "Scores", "Misses"]},
-            title="Ballintubber Shots, Scores and Misses per Match",
+            title="Team A Shots, Scores and Misses per Match",
             color_discrete_map={
                 "Shots": "#1f77b4",
                 "Scores": "#90EE90",
@@ -3851,23 +3831,24 @@ with tab2:
             ko_df["__stat1_lower__"] = ko_df[cols["stat1"]].astype(str).str.lower()
             ko_df = ko_df[ko_df["__stat1_lower__"].str.contains("kick ?out", na=False)]
     
+            ko_df = ko_df[ko_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])].copy()
             if not ko_df.empty:
-                ko_df["__team_lower__"] = ko_df[cols["team"]].astype(str).str.lower()
-                ko_df["__is_ball__"] = ko_df["__team_lower__"] == "ballintubber"
+                ko_df["__is_team_a__"] = ko_df[TEAM_ROLE].eq(TEAM_A)
                 ko_df["__is_won__"] = ko_df["__stat1_lower__"].str.contains("won", na=False)
                 ko_df["__is_lost__"] = ko_df["__stat1_lower__"].str.contains("lost", na=False)
     
                 summary = (
                     ko_df.groupby(cols["match_no"])
                     .agg(
-                        Own_KO_Won=("__is_won__", lambda x: ((ko_df.loc[x.index, "__is_ball__"]) & x).sum()),
-                        Own_KO_Lost=("__is_lost__", lambda x: ((ko_df.loc[x.index, "__is_ball__"]) & x).sum()),
-                        Opp_KO_Won=("__is_lost__", lambda x: ((~ko_df.loc[x.index, "__is_ball__"]) & x).sum()),
-                        Opp_KO_Lost=("__is_won__", lambda x: ((~ko_df.loc[x.index, "__is_ball__"]) & x).sum()),
+                        Own_KO_Won=("__is_won__", lambda x: ((ko_df.loc[x.index, "__is_team_a__"]) & x).sum()),
+                        Own_KO_Lost=("__is_lost__", lambda x: ((ko_df.loc[x.index, "__is_team_a__"]) & x).sum()),
+                        Opp_KO_Won=("__is_lost__", lambda x: ((~ko_df.loc[x.index, "__is_team_a__"]) & x).sum()),
+                        Opp_KO_Lost=("__is_won__", lambda x: ((~ko_df.loc[x.index, "__is_team_a__"]) & x).sum()),
                     )
                     .reset_index()
                 )
     
+                summary = sort_match_rows(summary)
                 summary["match_label"] = summary[cols["match_no"]].astype(str).map(
                     lambda x: next((label for label, num in match_labels.items() if str(num) == x), x)
                 )
@@ -3878,7 +3859,7 @@ with tab2:
                     summary["Own_KO_Won"] - summary["Own_KO_Lost"]
                 )
                 
-                # Reverse opposition perspective for this table only
+                # Reverse Team B perspective for this table only
                 summary["Opp KO Index +/-"] = (
                     summary["Opp_KO_Won"] - summary["Opp_KO_Lost"]
                 )
@@ -3902,16 +3883,23 @@ with tab2:
                 st.markdown(
                     """
                     <div style="font-size:12px; margin-top:4px; margin-bottom:12px; color:grey;">
-                        <b>Note:</b> Kickout Index is shown from Ballintubber's perspective.
-                        Positive values are favourable to Ballintubber, negative values are unfavourable.
-                        Opposition kickout values are therefore reversed for interpretation.
+                        <b>Note:</b> Kickout Index is shown from Team A’s perspective.
+                        Positive values are favourable to Team A, negative values are unfavourable.
+                        Team B kickout values are therefore reversed for interpretation.
                     </div>
                     """,
                     unsafe_allow_html=True
                 )
     
                 st.dataframe(
-                    summary.style.set_properties(**{
+                    summary.rename(columns={
+                        "Own_KO_Won": "Team A KO Won",
+                        "Own_KO_Lost": "Team A KO Lost",
+                        "Own KO Index +/-": "Team A KO Index +/-",
+                        "Opp_KO_Won": "Team B KO Won",
+                        "Opp_KO_Lost": "Team B KO Lost",
+                        "Opp KO Index +/-": "Team B KO Index +/-",
+                    }).style.set_properties(**{
                         "font-size": "13px"
                     }),
                     hide_index=True,
@@ -3922,7 +3910,7 @@ with tab2:
 
         non_score_df = plot_df.copy()
         non_score_df = non_score_df[
-            non_score_df[cols["team"]].astype(str).str.lower() == "ballintubber"
+            non_score_df[TEAM_ROLE].eq(TEAM_A)
         ]
     
         non_score_df["__stat1_lower__"] = non_score_df[cols["stat1"]].astype(str).str.lower()
@@ -4003,15 +3991,10 @@ with tab4:
     test_df = df.copy()
 
     if cols["match_no"] and match_display_choices:
-        selected_match_nos = [
-            match_labels[label]
-            for label in match_display_choices
-        ]
-
         test_df = test_df[
             test_df[cols["match_no"]]
             .astype(str)
-            .isin(selected_match_nos)
+            .isin(match_display_choices)
         ].copy()
 
     test_df = test_df.reset_index(drop=True)
@@ -4050,6 +4033,7 @@ with tab4:
 
         score_rows = match_source_df[
             match_source_df["__stat1_lower__"].isin(score_events_source)
+            & match_source_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])
         ].copy()
 
         for idx in score_rows.index:
@@ -4068,12 +4052,7 @@ with tab4:
                 source = source_result
                 source_event_row = None
 
-            team_value = str(score_rows.loc[idx, cols["team"]]).strip()
-
-            if team_value.lower() == "ballintubber":
-                team_group = "Ballintubber"
-            else:
-                team_group = "Opposition"
+            team_group = score_rows.loc[idx, TEAM_ROLE]
 
             source_results.append({
                 "Match": match_label,
@@ -4091,6 +4070,9 @@ with tab4:
                 "Source Y": source_event_row[cols["y"]] if source_event_row is not None else None
             })
 
+    if not source_results:
+        st.info("No scoring events for the assigned teams in this selection.")
+        st.stop()
     source_table = pd.DataFrame(source_results)
 
     with st.expander(
@@ -4197,7 +4179,7 @@ with tab4:
 
     source_order = {
         "Turnover Won": 1,
-        "Opposition Kickout Won": 2,
+        "Other Team’s Kickout Won": 2,
         "Own Kickout Won": 3,
         "Short Won": 4,
         "Free Won": 5,
@@ -4256,8 +4238,8 @@ with tab4:
                 "Source": source_category_order
             },
             color_discrete_map={
-                "Ballintubber": "red",
-                "Opposition": "lightgrey"
+                TEAM_A: "red",
+                TEAM_B: "lightgrey"
             }
         )
 
