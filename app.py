@@ -3981,10 +3981,9 @@ with tab2:
             else:
                 st.info("No kickout data for current filters.")
 
-        non_score_df = plot_df.copy()
-        non_score_df = non_score_df[
-            non_score_df[TEAM_ROLE].eq(TEAM_A)
-        ]
+        non_score_df = plot_df[
+            plot_df[TEAM_ROLE].isin([TEAM_A, TEAM_B])
+        ].copy()
     
         non_score_df["__stat1_lower__"] = non_score_df[cols["stat1"]].astype(str).str.lower()
         non_score_df["__stat2_lower__"] = non_score_df[cols["stat2"]].astype(str).str.lower()
@@ -4609,4 +4608,5 @@ with tab4:
                     hide_index=True,
                     height=760
                 )
+
 
