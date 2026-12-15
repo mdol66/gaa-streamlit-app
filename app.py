@@ -1,4 +1,5 @@
 import math
+from html import escape
 from typing import Optional
 
 import pandas as pd
@@ -299,11 +300,34 @@ def build_pitch_shapes() -> list[dict]:
     return shapes
 
 
-def add_pitch_labels(fig: go.Figure) -> None:
+def club_labels(match_keys, match_names):
+    def names_for_side(side):
+        names = {}
+        for match in match_keys:
+            name = match_names[match][side]
+            key = team_key(name)
+            if key not in EXPLICIT_TEAM_A | EXPLICIT_TEAM_B | {"unassigned"}:
+                names.setdefault(key, name)
+        return list(names.values())
+
+    def short_label(names, fallback):
+        if not names:
+            return fallback
+        return " / ".join(names[:2]) + (f" + {len(names)-2} more" if len(names) > 2 else "")
+
+    a, b = names_for_side(0), names_for_side(1)
+    left = short_label(a, "Unnamed club (left)")
+    right = short_label(b, "Unnamed club (right)")
+    if left == right:
+        left, right = f"{left} (left)", f"{right} (right)"
+    return left, right
+
+
+def add_pitch_labels(fig: go.Figure, goal_names) -> None:
     fig.add_annotation(
         x=50,
         y=0,
-        text=f"{TEAM_B} GOAL",
+        text=f"{escape(goal_names[1])} GOAL" if goal_names[1] else "GOAL",
         showarrow=False,
         font=dict(
             size=18,
@@ -314,7 +338,7 @@ def add_pitch_labels(fig: go.Figure) -> None:
     fig.add_annotation(
         x=50,
         y=100,
-        text=f"{TEAM_A} GOAL",
+        text=f"{escape(goal_names[0])} GOAL" if goal_names[0] else "GOAL",
         showarrow=False,
         font=dict(
             size=18,
@@ -340,7 +364,7 @@ def add_pitch_labels(fig: go.Figure) -> None:
         )
 
 
-def make_pitch_figure(title: str = "Pitch Map") -> go.Figure:
+def make_pitch_figure(title: str = "Pitch Map", goal_names=(None, None)) -> go.Figure:
     fig = go.Figure()
     fig.update_layout(
         title=title,
@@ -354,7 +378,7 @@ def make_pitch_figure(title: str = "Pitch Map") -> go.Figure:
     )
     fig.update_xaxes(range=[3.5, 96.5], visible=False, fixedrange=True)
     fig.update_yaxes(range=[100, 0], visible=False, fixedrange=True, scaleanchor="x", scaleratio=1)
-    add_pitch_labels(fig)
+    add_pitch_labels(fig, goal_names)
     return fig
 
 
@@ -1137,6 +1161,9 @@ with st.sidebar.form("filter_form"):
     if match_display_choices:
         plot_df = plot_df[plot_df[MATCH_KEY].isin(match_display_choices)]
 
+    filtered_matches = plot_df[MATCH_KEY].unique()
+    analysis_a, analysis_b = club_labels(filtered_matches, match_names)
+
     if cols["team"]:
         teams = sorted([
             t for t in plot_df[cols["team"]].dropna().astype(str).unique().tolist()
@@ -1366,13 +1393,11 @@ with tab0:
             .str.lower()
         )
 
-    selected_match_text = f"{TEAM_A} v {TEAM_B}"
     dashboard_matches = dashboard_df[MATCH_KEY].unique()
-    if len(dashboard_matches) == 1:
-        name_a, name_b = match_names[dashboard_matches[0]]
-        selected_match_text = f"{TEAM_A}: {name_a} v {TEAM_B}: {name_b}"
-    elif len(dashboard_matches) > 1:
-        selected_match_text += " · Multiple matches selected"
+    dashboard_a, dashboard_b = club_labels(dashboard_matches, match_names)
+    selected_match_text = f"{dashboard_a} v {dashboard_b}"
+    if len(dashboard_matches) > 1:
+        selected_match_text += f" · {len(dashboard_matches)} matches combined"
     team_a_goals = 0
     team_a_points = 0
     team_b_goals = 0
@@ -1438,8 +1463,8 @@ with tab0:
     st.markdown(f"### {selected_match_text}")
     st.markdown(f"#### Score: {scoreline_text}")
     st.caption(
-        f"Score check: {TEAM_A} {team_a_total_points} pts | "
-        f"{TEAM_B} "
+        f"Score check: {dashboard_a} {team_a_total_points} pts | "
+        f"{dashboard_b} "
         f"{team_b_total_points} pts"
     )
 
@@ -1640,8 +1665,8 @@ with tab0:
                         margin-bottom:12px;
                         text-transform:uppercase;
                     ">
-                        <span>{TEAM_A}</span>
-                        <span>{TEAM_B}</span>
+                        <span>{escape(dashboard_a)}</span>
+                        <span>{escape(dashboard_b)}</span>
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -1797,8 +1822,8 @@ with tab0:
                 margin-bottom:6px;
                 text-transform:uppercase;
             ">
-                <span>{TEAM_A}</span>
-                <span>{TEAM_B}</span>
+                <span>{escape(dashboard_a)}</span>
+                <span>{escape(dashboard_b)}</span>
             </div>
             """,
             unsafe_allow_html=True
@@ -1912,14 +1937,14 @@ with tab0:
             [
                 team_a_scorers.rename(
                     columns={
-                        "Player": TEAM_A,
-                        "Score": "Team A Score"
+                        "Player": dashboard_a,
+                        "Score": f"{dashboard_a} Score"
                     }
                 ),
                 team_b_scorers.rename(
                     columns={
-                        "Player": TEAM_B,
-                        "Score": "Team B Score"
+                        "Player": dashboard_b,
+                        "Score": f"{dashboard_b} Score"
                     }
                 )
             ],
@@ -2152,8 +2177,8 @@ with tab0:
                             margin-bottom:6px;
                             text-transform:uppercase;
                         ">
-                            <span>{TEAM_A}</span>
-                            <span>{TEAM_B}</span>
+                            <span>{escape(dashboard_a)}</span>
+                            <span>{escape(dashboard_b)}</span>
                         </div>
                         """,
                         unsafe_allow_html=True
@@ -2173,7 +2198,7 @@ with tab0:
                     
                 st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
     
-                st.markdown("### Team A Kickout Receivers")
+                st.markdown(f"### {dashboard_a} Kickout Receivers")
     
                 ko_receivers_df = dashboard_df.copy()
     
@@ -2333,7 +2358,7 @@ with tab0:
                     color=team_a_scores_h1["marker_colour"],
                     line=dict(color="#444444", width=1)
                 ),
-                name="Team A Scores",
+                name=f"{escape(dashboard_a)} Scores",
                 hovertext=team_a_scores_h1[cols["player"]],
                 hoverinfo="text"
             )
@@ -2392,7 +2417,7 @@ with tab0:
                         lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                     )
                 ),
-                name="Team A Misses",
+                name=f"{escape(dashboard_a)} Misses",
                 hovertext=team_a_misses_h1[cols["stat1"]],
                 hoverinfo="text"
             )
@@ -2408,7 +2433,7 @@ with tab0:
                     color=team_b_scores_h1["marker_colour"],
                     line=dict(color="#444444", width=1)
                 ),
-                name="Team B Scores",
+                name=f"{escape(dashboard_b)} Scores",
                 hovertext=team_b_scores_h1[cols["player"]],
                 hoverinfo="text"
             )
@@ -2429,7 +2454,7 @@ with tab0:
                         lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                     )
                 ),
-                name="Team B Misses",
+                name=f"{escape(dashboard_b)} Misses",
                 hovertext=team_b_misses_h1[cols["stat1"]],
                 hoverinfo="text"
             )
@@ -2482,7 +2507,7 @@ with tab0:
                 symbol=team_a_kickouts_h1["kickout_symbol"],
                 line=dict(color="#444444", width=1)
             ),
-            name="Team A Kickouts",
+            name=f"{escape(dashboard_a)} Kickouts",
             hovertext=team_a_kickouts_h1[cols["stat1"]],
             hoverinfo="text"
         )
@@ -2499,7 +2524,7 @@ with tab0:
                 symbol=team_b_kickouts_h1["kickout_symbol"],
                 line=dict(color="#444444", width=1)
             ),
-            name="Team B Kickouts",
+            name=f"{escape(dashboard_b)} Kickouts",
             hovertext=team_b_kickouts_h1[cols["stat1"]],
             hoverinfo="text"
         )
@@ -2572,10 +2597,10 @@ with tab0:
             tickmode="array",
             tickvals=[1, 2, 3, 4, 5],
             ticktext=[
-                "Team A Scores",
-                "Team B Scores",
-                "Team A Kickouts",
-                "Team B Kickouts",
+                f"{escape(dashboard_a)} Scores",
+                f"{escape(dashboard_b)} Scores",
+                f"{escape(dashboard_a)} Kickouts",
+                f"{escape(dashboard_b)} Kickouts",
                 "Turnovers"
             ],
             range=[0.5, 5.5]
@@ -2673,7 +2698,7 @@ with tab0:
                         color=team_a_scores_h2["marker_colour"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Team A Scores",
+                    name=f"{escape(dashboard_a)} Scores",
                     hovertext=team_a_scores_h2[cols["player"]],
                     hoverinfo="text"
                 )
@@ -2703,7 +2728,7 @@ with tab0:
                             lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                         )
                     ),
-                    name="Team A Misses",
+                    name=f"{escape(dashboard_a)} Misses",
                     hovertext=team_a_misses_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
@@ -2719,7 +2744,7 @@ with tab0:
                         color=team_b_scores_h2["marker_colour"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Team B Scores",
+                    name=f"{escape(dashboard_b)} Scores",
                     hovertext=team_b_scores_h2[cols["player"]],
                     hoverinfo="text"
                 )
@@ -2740,7 +2765,7 @@ with tab0:
                             lambda x: "circle-open" if "short" in str(x).lower() else "x-thin-open"
                         )
                     ),
-                    name="Team B Misses",
+                    name=f"{escape(dashboard_b)} Misses",
                     hovertext=team_b_misses_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
@@ -2795,7 +2820,7 @@ with tab0:
                         symbol=team_a_kickouts_h2["kickout_symbol"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Team A Kickouts",
+                    name=f"{escape(dashboard_a)} Kickouts",
                     hovertext=team_a_kickouts_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
@@ -2812,7 +2837,7 @@ with tab0:
                         symbol=team_b_kickouts_h2["kickout_symbol"],
                         line=dict(color="#444444", width=1)
                     ),
-                    name="Team B Kickouts",
+                    name=f"{escape(dashboard_b)} Kickouts",
                     hovertext=team_b_kickouts_h2[cols["stat1"]],
                     hoverinfo="text"
                 )
@@ -2882,10 +2907,10 @@ with tab0:
                     tickmode="array",
                     tickvals=[1, 2, 3, 4, 5],
                     ticktext=[
-                        "Team A Scores",
-                        "Team B Scores",
-                        "Team A Kickouts",
-                        "Team B Kickouts",
+                        f"{escape(dashboard_a)} Scores",
+                        f"{escape(dashboard_b)} Scores",
+                        f"{escape(dashboard_a)} Kickouts",
+                        f"{escape(dashboard_b)} Kickouts",
                         "Turnovers"
                     ],
                     range=[0.5, 5.5]
@@ -2906,7 +2931,7 @@ with tab0:
             )
 
 with tab1:
-    fig = make_pitch_figure()
+    fig = make_pitch_figure(goal_names=(analysis_a, analysis_b) if len(filtered_matches) == 1 else (None, None))
 
     marker_df = plot_df.copy()
 
@@ -3469,7 +3494,7 @@ with tab2:
                 x="Metric",
                 y="Count",
                 text="Count",
-                title="Team A Scoring Summary",
+                title=f"{escape(analysis_a)} Scoring Summary",
                 color="Metric",
                 color_discrete_map={
                     "Shots": "#1f77b4",
@@ -3525,7 +3550,7 @@ with tab2:
                 x="Metric",
                 y="Count",
                 text="Count",
-                title="Team B Scoring Summary",
+                title=f"{escape(analysis_b)} Scoring Summary",
                 color="Metric",
                 color_discrete_map={
                     "Shots": "#1f77b4",
@@ -3658,7 +3683,7 @@ with tab2:
             color="measure",
             barmode="group",
             category_orders={"measure": ["Shots", "Scores", "Misses"]},
-            title="Team A Shots, Scores and Misses per Match",
+            title=f"{escape(analysis_a)} Shots, Scores and Misses per Match",
             color_discrete_map={
                 "Shots": "#1f77b4",
                 "Scores": "#90EE90",
@@ -3849,6 +3874,8 @@ with tab2:
                 )
     
                 summary = sort_match_rows(summary)
+                left_clubs, right_clubs = zip(*(club_labels([key], match_names) for key in summary[MATCH_KEY]))
+                mixed_clubs = len(set(left_clubs)) > 1 or len(set(right_clubs)) > 1
                 summary["match_label"] = summary[cols["match_no"]].astype(str).map(
                     lambda x: next((label for label, num in match_labels.items() if str(num) == x), x)
                 )
@@ -3880,25 +3907,26 @@ with tab2:
                     "Overall KO Index +/-"
                 ]]
     
-                st.markdown(
-                    """
-                    <div style="font-size:12px; margin-top:4px; margin-bottom:12px; color:grey;">
-                        <b>Note:</b> Kickout Index is shown from Team A’s perspective.
-                        Positive values are favourable to Team A, negative values are unfavourable.
-                        Team B kickout values are therefore reversed for interpretation.
-                    </div>
-                    """,
-                    unsafe_allow_html=True
+                if mixed_clubs:
+                    summary.insert(1, "Left club", left_clubs)
+                    summary.insert(2, "Right club", right_clubs)
+                    left_name, right_name = "Left club", "Right club"
+                else:
+                    left_name, right_name = left_clubs[0], right_clubs[0]
+
+                st.caption(
+                    f"The kickout index uses {left_name}'s perspective: positive is favourable. "
+                    f"{right_name}'s figures are reversed for this calculation."
                 )
-    
+
                 st.dataframe(
                     summary.rename(columns={
-                        "Own_KO_Won": "Team A KO Won",
-                        "Own_KO_Lost": "Team A KO Lost",
-                        "Own KO Index +/-": "Team A KO Index +/-",
-                        "Opp_KO_Won": "Team B KO Won",
-                        "Opp_KO_Lost": "Team B KO Lost",
-                        "Opp KO Index +/-": "Team B KO Index +/-",
+                        "Own_KO_Won": f"{left_name} KO Won",
+                        "Own_KO_Lost": f"{left_name} KO Lost",
+                        "Own KO Index +/-": f"{left_name} KO Index +/-",
+                        "Opp_KO_Won": f"{right_name} KO Won",
+                        "Opp_KO_Lost": f"{right_name} KO Lost",
+                        "Opp KO Index +/-": f"{right_name} KO Index +/-",
                     }).style.set_properties(**{
                         "font-size": "13px"
                     }),
@@ -4018,6 +4046,10 @@ with tab4:
     )
 
     source_results = []
+    source_labels = dict(zip(
+        (TEAM_A, TEAM_B),
+        club_labels(test_df[MATCH_KEY].unique(), match_names)
+    ))
 
     if cols["match_no"]:
         match_groups = test_df.groupby(
@@ -4059,6 +4091,7 @@ with tab4:
                 "Half": score_rows.loc[idx, cols["half"]],
                 "Time": score_rows.loc[idx, cols["time"]],
                 "Team": team_group,
+                "Club": club_labels([match_label], match_names)[0 if team_group == TEAM_A else 1],
                 "Score": score_rows.loc[idx, cols["stat1"]],
                 "Source": source,
                 "Source Half": source_event_row[cols["half"]] if source_event_row is not None else None,
@@ -4080,7 +4113,7 @@ with tab4:
         expanded=False
     ):
         st.dataframe(
-            source_table,
+            source_table.drop(columns="Team").rename(columns={"Club": "Team"}),
             use_container_width=True,
             hide_index=True
         )
@@ -4220,7 +4253,7 @@ with tab4:
 
     with source_col1:
         st.dataframe(
-            source_summary,
+            source_summary.assign(Team=source_summary["Team"].map(source_labels)),
             use_container_width=True,
             hide_index=True
         )
@@ -4242,6 +4275,13 @@ with tab4:
                 TEAM_B: "lightgrey"
             }
         )
+
+        for trace in fig_source.data:
+            role = trace.name
+            club = escape(source_labels[role])
+            if trace.hovertemplate:
+                trace.hovertemplate = trace.hovertemplate.replace(f"Team={role}", f"Team={club}")
+            trace.update(name=club, legendgroup=club)
 
         fig_source.update_layout(
             height=360,
@@ -4280,6 +4320,7 @@ with tab4:
         selected_trace_team = st.selectbox(
             "Trace Team",
             trace_team_options,
+            format_func=source_labels.__getitem__,
             key="trace_team_select"
         )
 
@@ -4349,8 +4390,10 @@ with tab4:
             - trace_map_df["__source_y_plot__"]
         )
 
+        trace_matches = trace_map_df["Match"].unique()
         trace_fig = make_pitch_figure(
-            title="Source Event Locations"
+            title="Source Event Locations",
+            goal_names=club_labels(trace_matches, match_names) if len(trace_matches) == 1 else (None, None),
         )
 
         trace_score_series = (
