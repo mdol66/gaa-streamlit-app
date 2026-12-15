@@ -1,4 +1,5 @@
 import math
+import re
 from html import escape
 from typing import Optional
 
@@ -142,13 +143,51 @@ def fixture_teams(df, team_col):
     return fixtures
 
 
-def default_team_roles(names):
-    """Use known role labels first, otherwise use the fixture's event order."""
+HALF_START_HEADER = re.compile(
+    r"^\s*\.?\s*(?:1st|2nd) half start:\s*"
+    r"\d{1,2}:\d{2}\s+\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\s+(?P<fixture>.+?)\s*$",
+    re.IGNORECASE,
+)
+FIXTURE_SEPARATOR = re.compile(r"\s+v(?:s)?\.?\s+", re.IGNORECASE)
+
+
+def recorded_fixture_orders(df, summary_col, fixtures):
+    """Read both clubs in recorder header order, only when they match the events."""
+    if not summary_col:
+        return {}
+    orders = {}
+    for match, events in df.groupby(MATCH_KEY, sort=False):
+        names = fixtures[match]
+        if len(names) != 2:
+            continue
+        candidates = set()
+        for value in events[summary_col].dropna():
+            header = HALF_START_HEADER.fullmatch(str(value))
+            if not header:
+                continue
+            fixture_title = header["fixture"]
+            for separator in FIXTURE_SEPARATOR.finditer(fixture_title):
+                pair = (
+                    team_key(fixture_title[:separator.start()]),
+                    team_key(fixture_title[separator.end():]),
+                )
+                if set(pair) == set(names):
+                    candidates.add(pair)
+        # Contradictory start rows are not a basis for a confident assignment.
+        if len(candidates) == 1:
+            orders[match] = next(iter(candidates))
+    return orders
+
+
+def default_team_roles(names, recorded_order=None):
+    """Prefer known roles, then the recorder's fixture heading, then a fallback."""
     keys = list(names)
     a = next((k for k in keys if k in EXPLICIT_TEAM_A), None)
     if a is None:
         a = next((k for k in keys if k in LEGACY_TEAM_A), None)
     b = next((k for k in keys if k in EXPLICIT_TEAM_B), None)
+    if a is None and b is None and recorded_order is not None:
+        return recorded_order
     if len(keys) <= 2:
         if a is None:
             a = next((k for k in keys if k != b), None)
@@ -1049,7 +1088,12 @@ else:
     df[MATCH_KEY] = "Selected match"
 cols["match_no"] = MATCH_KEY
 fixtures = fixture_teams(df, cols["team"])
-assignments = {key: default_team_roles(names) for key, names in fixtures.items()}
+summary_col = first_existing(df, [["summary"]], required=False)
+recorded_orders = recorded_fixture_orders(df, summary_col, fixtures)
+assignments = {
+    key: default_team_roles(names, recorded_orders.get(key))
+    for key, names in fixtures.items()
+}
 
 override_key = repr(("role_overrides", uploaded.file_id))
 if override_key not in st.session_state:
@@ -1057,16 +1101,17 @@ if override_key not in st.session_state:
 assignments.update(st.session_state[override_key])
 
 with st.sidebar.expander("Team A / Team B assignment"):
-    st.caption(
-        "Historical files default Ballintubber (or BT) to Team A. Named teams "
-        "without role labels default to first appearance. Check which side was "
-        "recorded from the original Team A perspective before analysing."
-    )
     fixture = st.selectbox(
         "Match to check or change", ordered_matches(fixtures),
         index=len(fixtures) - 1, key=repr(("role_fixture", uploaded.file_id))
     )
     names = fixtures[fixture]
+    if set(names) & (LEGACY_TEAM_A | EXPLICIT_TEAM_A | EXPLICIT_TEAM_B):
+        st.caption("Default: known team roles. Ballintubber (or BT) is Team A in historical files.")
+    elif fixture in recorded_orders:
+        st.caption("Default: club order in the recording app’s match heading. You can override it here.")
+    else:
+        st.caption("No matching match heading. Confirm Team A is Team 1 from the recording app before using the pitch map.")
     default_a, default_b = assignments[fixture]
     options_a = [None, *names]
     team_a = st.selectbox(
